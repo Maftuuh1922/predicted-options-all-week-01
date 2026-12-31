@@ -287,7 +287,7 @@ async function manageOpenPositions(ctx, positions, nyse) {
     const isUs = OCC_SYMBOL_RE.test(symbol.toUpperCase());
     if (isUs && !nyse.isOpen && !nyse.nearClose) continue;
 
-    const avgEntry = Number(pos.avg_entry_price ?? pos.average_entry_price ?? 0);
+    const avgEntry = Number(pos.avg_entry_price ?? pos.average_entry_price ?? pos.avg_cost ?? 0);
     const curPrice = Number(pos.current_price ?? pos.mark_price ?? 0);
     const meta = ctx.state.positionsMeta[symbol] || { openedAt: Date.now(), peakPnlPct: 0 };
 
