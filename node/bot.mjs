@@ -29,15 +29,20 @@ const DERIBIT_API = process.env.DERIBIT_API_URL?.trim() || 'https://www.deribit.
 
 const CONFIG = {
   pollIntervalSec: Number(process.env.POLL_INTERVAL_SEC || '60'),
-  maxSinglePosFrac: Number(process.env.MAX_POSITION_FRAC || '0.08'),
-  maxTotalExposureFrac: Number(process.env.MAX_TOTAL_EXPOSURE_FRAC || '0.20'),
-  takeProfitPct: Number(process.env.TAKE_PROFIT_PCT || '0.18'),
-  stopLossPct: Number(process.env.STOP_LOSS_PCT || '-0.10'),
-  trailingTriggerPct: Number(process.env.TRAILING_TRIGGER_PCT || '0.10'),
-  trailingGivebackPct: Number(process.env.TRAILING_GIVEBACK_PCT || '0.05'),
+  maxSinglePosFrac: Number(process.env.MAX_POSITION_FRAC || '0.16'),
+  maxUsSinglePosFrac: Number(process.env.MAX_US_POSITION_FRAC || '0.36'), // Up to 36% in 2 x 18% slices (each <25% cap)
+  maxUsSliceFrac: Number(process.env.MAX_US_SLICE_FRAC || '0.18'),
+  maxTotalExposureFrac: Number(process.env.MAX_TOTAL_EXPOSURE_FRAC || '0.55'),
+  maxDeribitExposureFrac: Number(process.env.MAX_DERIBIT_EXPOSURE_FRAC || '0.30'),
+  takeProfitPct: Number(process.env.TAKE_PROFIT_PCT || '0.28'),
+  stopLossPct: Number(process.env.STOP_LOSS_PCT || '-0.11'),
+  trailingTriggerPct: Number(process.env.TRAILING_TRIGGER_PCT || '0.12'),
+  trailingGivebackPct: Number(process.env.TRAILING_GIVEBACK_PCT || '0.045'),
   maxHoldMs: Number(process.env.MAX_HOLD_MIN || '240') * 60_000,
   dailyLossStopPct: Number(process.env.DAILY_LOSS_STOP_PCT || '-0.025'),
-  dailyProfitLockPct: Number(process.env.DAILY_PROFIT_LOCK_PCT || '0.08'),
+  dailyProfitBankPct: Number(process.env.DAILY_PROFIT_BANK_PCT || '0.12'), // +12% NYSE day -> flatten all & bank
+  dailyProfitLockPct: Number(process.env.DAILY_PROFIT_LOCK_PCT || '0.07'), // +7% activates trailing daily profit lock
+  dailyProfitPullbackPct: Number(process.env.DAILY_PROFIT_PULLBACK_PCT || '0.022'),
   maxSpreadFrac: Number(process.env.MAX_SPREAD_FRAC || '0.045'),
   usUnderlyings: (process.env.US_UNDERLYINGS || 'SPY,QQQ,AAPL,NVDA').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
   stateFile: resolve(process.env.BOT_STATE_FILE || '.bot-state.json'),
@@ -364,7 +369,7 @@ async function evaluateDeribit(ctx, equity, openSymbols, totalExposure, sizeMult
     { prefix: 'ETH_USDC', perp: 'ETH-PERPETUAL' },
   ];
   for (const { prefix, perp } of pairs) {
-    if (totalExposure >= equity * CONFIG.maxTotalExposureFrac) break;
+    if (totalExposure >= equity * CONFIG.maxDeribitExposureFrac) break;
     // Skip if we already hold an option on this underlying
     if ([...openSymbols].some((s) => s.startsWith(`${prefix}-`))) continue;
 
@@ -426,10 +431,10 @@ async function evaluateUsOptions(ctx, equity, openSymbols, totalExposure, sizeMu
         const mm = Number(m[2].slice(2, 4)) - 1;
         const dd = Number(m[2].slice(4, 6));
         const dte = (Date.UTC(yy, mm, dd, 21, 0) - nowMs) / 86_400_000;
-        if (dte < 3 || dte > 25) continue;
+        if (dte < 1.5 || dte > 18) continue;
         const strike = Number(m[4]) / 1000;
         const dist = Math.abs(strike - price) / price;
-        if (dist > 0.03) continue;
+        if (dist > 0.025) continue;
         scored.push({ symbol: sym.toUpperCase(), dte, strike, dist });
       }
 
@@ -437,18 +442,57 @@ async function evaluateUsOptions(ctx, equity, openSymbols, totalExposure, sizeMu
       const pick = scored[0];
       if (!pick) continue;
 
-      // Conservative 1-2 contracts sized well within risk budget
-      const qty = sizeMult >= 0.9 ? '2' : '1';
-      await placeTaggedOrder(ctx, {
-        symbol: pick.symbol,
-        side: 'buy',
-        qty,
-        reason: `us_mom(${underlying},spot=${price.toFixed(2)},strike=${pick.strike},dte=${pick.dte.toFixed(1)},dir=${dir})`,
-      });
-      ctx.state.positionsMeta[pick.symbol] = { openedAt: Date.now(), peakPnlPct: 0 };
-      openSymbols.add(pick.symbol);
-      totalExposure += Number(qty) * price * 0.02 * 100;
-      saveState(ctx.state);
+      // Estimate ATM/NTM option premium (sigma ~ 20% ETF / 35% stock) for equity-based sizing under 25% cap
+      const ivEst = (underlying === 'SPY' || underlying === 'QQQ') ? 0.19 : 0.35;
+      const intrinsic = wantCP === 'C' ? Math.max(0, price - pick.strike) : Math.max(0, pick.strike - price);
+      const timeVal = 0.42 * price * ivEst * Math.sqrt(Math.max(1, pick.dte) / 365);
+      const estContractUsd = Math.max(80, (intrinsic + timeVal) * 100);
+
+      const isIndex = underlying === 'SPY' || underlying === 'QQQ';
+      const targetBudget = Math.min(
+        equity * (isIndex ? CONFIG.maxUsSinglePosFrac : CONFIG.maxUsSliceFrac) * sizeMult,
+        equity * CONFIG.maxTotalExposureFrac - totalExposure,
+      );
+      const sliceBudget = equity * CONFIG.maxUsSliceFrac * sizeMult;
+      let remaining = targetBudget;
+      let boughtTotal = 0;
+
+      for (let s = 0; s < 2 && remaining >= estContractUsd; s++) {
+        const thisBudget = Math.min(remaining, sliceBudget);
+        let contracts = Math.max(1, Math.floor(thisBudget / estContractUsd));
+        contracts = Math.min(contracts, 120);
+        try {
+          await placeTaggedOrder(ctx, {
+            symbol: pick.symbol,
+            side: 'buy',
+            qty: String(contracts),
+            reason: `us_mom(${underlying},spot=${price.toFixed(2)},strike=${pick.strike},dte=${pick.dte.toFixed(1)},dir=${dir},s${s + 1})`,
+          });
+          boughtTotal += contracts;
+          remaining -= contracts * estContractUsd;
+        } catch (err) {
+          // If rejected by predicted.gg 25% size_cap, retry once at half size
+          if (/size|cap|buying|margin|limit/i.test(err.message) && contracts > 1) {
+            const half = Math.max(1, Math.floor(contracts / 2));
+            await placeTaggedOrder(ctx, {
+              symbol: pick.symbol,
+              side: 'buy',
+              qty: String(half),
+              reason: `us_mom_retry(${underlying},qty=${half},s${s + 1})`,
+            });
+            boughtTotal += half;
+          } else {
+            throw err;
+          }
+          break;
+        }
+      }
+      if (boughtTotal > 0) {
+        ctx.state.positionsMeta[pick.symbol] = { openedAt: Date.now(), peakPnlPct: 0 };
+        openSymbols.add(pick.symbol);
+        totalExposure += boughtTotal * estContractUsd;
+        saveState(ctx.state);
+      }
     } catch (e) {
       log(`us eval error (${underlying}): ${e.message}`);
     }
@@ -480,14 +524,50 @@ async function step(ctx) {
   // Always manage existing positions first (take profits / stops / EOD flatten)
   await manageOpenPositions(ctx, positions, nyse);
 
-  // Daily drawdown circuit breaker (critical for MPPM gamma=10)
-  if (dayPnlPct <= CONFIG.dailyLossStopPct) {
-    log(`CIRCUIT BREAKER: daily PnL ${(dayPnlPct * 100).toFixed(2)}% <= ${(CONFIG.dailyLossStopPct * 100).toFixed(1)}%. Pausing new entries for ${nyse.dateKey}.`);
+  // Track daily peak equity for MPPM(gamma=10) profit banking
+  ctx.state.dailyPeak = ctx.state.dailyPeak || {};
+  const prevPeak = ctx.state.dailyPeak[nyse.dateKey] ?? dayStart;
+  const dayPeak = Math.max(prevPeak, equity);
+  if (dayPeak !== prevPeak) {
+    ctx.state.dailyPeak[nyse.dateKey] = dayPeak;
+    saveState(ctx.state);
+  }
+  const dayPeakPct = dayStart > 0 ? (dayPeak - dayStart) / dayStart : 0;
+
+  // Hard daily profit bank (+12%) or trailing profit lock (peak >= +7% and pullback >= 2.2%) -> flatten all & halt for the day
+  const hitBank = dayPnlPct >= CONFIG.dailyProfitBankPct;
+  const hitTrailBank = dayPeakPct >= CONFIG.dailyProfitLockPct && (dayPeakPct - dayPnlPct) >= CONFIG.dailyProfitPullbackPct && dayPnlPct > 0.02;
+  if (hitBank || hitTrailBank) {
+    const why = hitBank ? `daily_profit_bank(+${(dayPnlPct * 100).toFixed(2)}%)` : `daily_trail_bank(peak=+${(dayPeakPct * 100).toFixed(2)}%,now=+${(dayPnlPct * 100).toFixed(2)}%)`;
+    log(`PROFIT BANK: ${why}. Flattening open positions and pausing entries for ${nyse.dateKey}.`);
+    for (const pos of positions) {
+      const qty = Number(pos.qty ?? pos.quantity ?? 0);
+      if (!(qty > 0)) continue;
+      const isUs = OCC_SYMBOL_RE.test(pos.symbol.toUpperCase());
+      if (isUs && !nyse.isOpen && !nyse.nearClose) continue;
+      await placeTaggedOrder(ctx, { symbol: pos.symbol, side: 'sell', qty: roundQty(pos.symbol, qty) || String(qty), reason: why });
+      delete ctx.state.positionsMeta[pos.symbol];
+    }
+    saveState(ctx.state);
     return;
   }
 
-  // Scale down risk once daily gain is strong to lock in green daily splits
-  const sizeMult = dayPnlPct >= CONFIG.dailyProfitLockPct ? 0.35 : 1.0;
+  // Daily drawdown circuit breaker (critical for MPPM gamma=10) -> flatten losing positions & halt for the day
+  if (dayPnlPct <= CONFIG.dailyLossStopPct) {
+    log(`CIRCUIT BREAKER: daily PnL ${(dayPnlPct * 100).toFixed(2)}% <= ${(CONFIG.dailyLossStopPct * 100).toFixed(1)}%. Flattening and pausing for ${nyse.dateKey}.`);
+    for (const pos of positions) {
+      const qty = Number(pos.qty ?? pos.quantity ?? 0);
+      if (!(qty > 0)) continue;
+      const isUs = OCC_SYMBOL_RE.test(pos.symbol.toUpperCase());
+      if (isUs && !nyse.isOpen && !nyse.nearClose) continue;
+      await placeTaggedOrder(ctx, { symbol: pos.symbol, side: 'sell', qty: roundQty(pos.symbol, qty) || String(qty), reason: 'daily_loss_circuit_breaker' });
+      delete ctx.state.positionsMeta[pos.symbol];
+    }
+    saveState(ctx.state);
+    return;
+  }
+
+  const sizeMult = dayPnlPct >= CONFIG.dailyProfitLockPct ? 0.45 : 1.0;
 
   const openSymbols = new Set(positions.filter((p) => Number(p.qty ?? p.quantity ?? 0) > 0).map((p) => p.symbol));
   let totalExposure = positions.reduce((sum, p) => sum + Math.abs(Number(p.market_value ?? 0)), 0);
