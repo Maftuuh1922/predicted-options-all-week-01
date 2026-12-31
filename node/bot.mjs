@@ -164,11 +164,41 @@ async function getYahooCandles(symbol) {
   return { price, closes };
 }
 
-async function selectDeribitOption(currencyPrefix, wantType) {
+const instrumentCache = new Map();
+
+// predicted.gg lists only a subset of options, spread across multiple pages.
+async function listPredictedOptions(ctx, underlying) {
+  const cached = instrumentCache.get(underlying);
+  if (cached && Date.now() - cached.at < 10 * 60_000) return cached.items;
+  const items = [];
+  const seen = new Set();
+  let cursor = '';
+  do {
+    const path = '/v1/instruments?asset_class=option&limit=500&underlying=' + encodeURIComponent(underlying)
+      + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    const page = await predictedApi(ctx.baseUrl, ctx.apiKey, path);
+    const batch = Array.isArray(page) ? page : (page.instruments || page.items || []);
+    items.push(...batch);
+    cursor = page.has_more && page.next_cursor ? String(page.next_cursor) : '';
+    if (cursor && seen.has(cursor)) throw new Error('Repeated instrument cursor for ' + underlying);
+    seen.add(cursor);
+  } while (cursor);
+  const usable = items.filter((x) => (!x.status || x.status === 'active') && !x.close_only);
+  instrumentCache.set(underlying, { at: Date.now(), items: usable });
+  return usable;
+}
+
+async function selectDeribitOption(ctx, currencyPrefix, wantType) {
   // currencyPrefix: 'BTC_USDC' or 'ETH_USDC', wantType: 'C' or 'P'
+  const dry = CONFIG.dryRun && ctx.apiKey === 'dry-run';
+  const listed = dry ? null : new Set(
+    (await listPredictedOptions(ctx, currencyPrefix.split('_')[0] + '-USD'))
+      .filter((x) => x.tradable !== false).map((x) => x.symbol)
+  );
   const url = `${DERIBIT_API}/get_book_summary_by_currency?currency=USDC&kind=option`;
   const data = await fetchJson(url);
   const items = (data?.result || []).filter((x) =>
+    (!listed || listed.has(x.instrument_name)) &&
     x.instrument_name?.startsWith(`${currencyPrefix}-`) &&
     x.instrument_name?.endsWith(`-${wantType}`) &&
     x.bid_price > 0 &&
@@ -190,6 +220,8 @@ async function selectDeribitOption(currencyPrefix, wantType) {
     const strike = Number(parts[2]);
     const spot = x.underlying_price || x.estimated_delivery_price || 0;
     if (!spot || !strike) continue;
+    const expiry = Date.parse(parts[1].replace(/^(\d{1,2})([A-Z]{3})(\d{2})$/, '$1 $2 20$3') + ' 08:00:00 UTC');
+    if (!Number.isFinite(expiry) || expiry - now < 24 * 3600 * 1000) continue;
     const moneyness = Math.abs(strike - spot) / spot;
     if (moneyness > 0.08) continue; // Keep near-the-money for high delta & tight spreads
     candidates.push({
@@ -342,7 +374,7 @@ async function evaluateDeribit(ctx, equity, openSymbols, totalExposure, sizeMult
       if (sig.dir === 0) continue;
 
       const wantType = sig.dir > 0 ? 'C' : 'P';
-      const contract = await selectDeribitOption(prefix, wantType);
+      const contract = await selectDeribitOption(ctx, prefix, wantType);
       if (!contract) continue;
 
       const budget = equity * CONFIG.maxSinglePosFrac * sizeMult;
@@ -381,8 +413,7 @@ async function evaluateUsOptions(ctx, equity, openSymbols, totalExposure, sizeMu
       const dir = sig.dir !== 0 ? sig.dir : (ctx.state.usFillCount === 0 ? (closes[closes.length - 1] >= closes[closes.length - 6] ? 1 : -1) : 0);
       if (dir === 0) continue;
 
-      const instrResp = await predictedApi(ctx.baseUrl, ctx.apiKey, `/v1/instruments?underlying=${encodeURIComponent(underlying)}&asset_class=option`);
-      const list = Array.isArray(instrResp) ? instrResp : (instrResp.instruments || instrResp.items || []);
+      const list = (await listPredictedOptions(ctx, underlying)).filter((x) => x.tradable !== false);
       const wantCP = dir > 0 ? 'C' : 'P';
       const nowMs = Date.now();
 
