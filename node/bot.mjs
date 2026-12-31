@@ -1,50 +1,26 @@
-// Live two-venue options trading bot for predicted-options-all-week-01 (Node 22+, stdlib only).
-// Objective: maximize annualized MPPM (gamma = 10) and minimize max_drawdown across NYSE trading-day splits.
-//
-// Strategy overview:
-// 1. Defined-risk LONG single-leg options only (asset_class: "option" everywhere; zero out-of-class fills).
-// 2. Two venues:
-//    - Deribit USDC-settled BTC & ETH options (24/7): selects liquid 3-35 DTE contracts with |delta| in 0.35-0.65
-//      and bid-ask spread <= 4.5% of mid (avoiding predicted.gg's 5% spread surcharge and 10% spread rejection).
-//      Trades confirmed intraday momentum + IV/RV sanity filter using Deribit public candles & tickers.
-//    - US listed options (SPY, QQQ, AAPL, NVDA) during regular NYSE hours (9:30 AM - 4:00 PM ET, Mon-Fri, ex-holidays):
-//      queries predicted.gg's /v1/instruments, uses Yahoo Finance v8 5m intraday trend to trade liquid NTM contracts,
-//      and flattens before 3:45 PM ET to avoid overnight gap risk. Guarantees >= 1 US option fill so predicted.gg
-//      signs the window on the 252-day NYSE grid.
-// 3. Strict MPPM(gamma=10) risk & drawdown controls:
-//    - Per-position cap <= 8% of equity (well under predicted.gg's 25% order cap); total open option exposure <= 20%.
-//    - Take-profit (+18%), trailing stop (locks 50% of gains above +10%), hard stop-loss (-10%), max hold 4 hours.
-//    - Daily drawdown circuit breaker: pauses new entries for the rest of the NYSE day if daily equity drops > 2.5%,
-//      and scales down risk if daily gain exceeds +8% to lock in green daily splits.
-// 4. Repo-to-tape attribution: 100% of orders tagged client_order_id = "mf1.<commit8>.<n>".
+// Live predicted.gg options bot for predicted-options-all-week-01.
+// Node 22+, stdlib only. Strategy rules live in ./strategy.mjs.
+// Every race order is tagged client_order_id = mf1.<RACE_COMMIT8>.<n>.
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  STRATEGY,
+  classifySymbol,
+  parseDeribitExpiryMs,
+  parseOccExpiryMs,
+  runCycle,
+  spreadOk,
+  trendSignal,
+} from './strategy.mjs';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
-const OCC_SYMBOL_RE = /^([A-Z]{1,6})(\d{6})([CP])(\d{8})$/;
 const ASSET_CLASS = 'option';
 const DERIBIT_API = process.env.DERIBIT_API_URL?.trim() || 'https://www.deribit.com/api/v2/public';
 
-const CONFIG = {
-  pollIntervalSec: Number(process.env.POLL_INTERVAL_SEC || '60'),
-  maxSinglePosFrac: Number(process.env.MAX_POSITION_FRAC || '0.16'),
-  maxUsSinglePosFrac: Number(process.env.MAX_US_POSITION_FRAC || '0.36'), // Up to 36% in 2 x 18% slices (each <25% cap)
-  maxUsSliceFrac: Number(process.env.MAX_US_SLICE_FRAC || '0.18'),
-  maxTotalExposureFrac: Number(process.env.MAX_TOTAL_EXPOSURE_FRAC || '0.55'),
-  maxDeribitExposureFrac: Number(process.env.MAX_DERIBIT_EXPOSURE_FRAC || '0.30'),
-  takeProfitPct: Number(process.env.TAKE_PROFIT_PCT || '0.28'),
-  stopLossPct: Number(process.env.STOP_LOSS_PCT || '-0.11'),
-  trailingTriggerPct: Number(process.env.TRAILING_TRIGGER_PCT || '0.12'),
-  trailingGivebackPct: Number(process.env.TRAILING_GIVEBACK_PCT || '0.045'),
-  maxHoldMs: Number(process.env.MAX_HOLD_MIN || '240') * 60_000,
-  dailyLossStopPct: Number(process.env.DAILY_LOSS_STOP_PCT || '-0.025'),
-  dailyProfitBankPct: Number(process.env.DAILY_PROFIT_BANK_PCT || '0.12'), // +12% NYSE day -> flatten all & bank
-  dailyProfitLockPct: Number(process.env.DAILY_PROFIT_LOCK_PCT || '0.07'), // +7% activates trailing daily profit lock
-  dailyProfitPullbackPct: Number(process.env.DAILY_PROFIT_PULLBACK_PCT || '0.022'),
-  maxSpreadFrac: Number(process.env.MAX_SPREAD_FRAC || '0.045'),
-  usUnderlyings: (process.env.US_UNDERLYINGS || 'SPY,QQQ,AAPL,NVDA').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
+const RUNTIME = {
+  pollIntervalSec: Number(process.env.POLL_INTERVAL_SEC || String(STRATEGY.pollHintSec)),
   stateFile: resolve(process.env.BOT_STATE_FILE || '.bot-state.json'),
   dryRun: process.env.DRY_RUN === '1',
   runOnce: process.env.ONCE === '1',
@@ -56,18 +32,24 @@ function log(msg) {
 
 function loadState() {
   try {
-    if (existsSync(CONFIG.stateFile)) {
-      return JSON.parse(readFileSync(CONFIG.stateFile, 'utf8'));
-    }
+    if (existsSync(RUNTIME.stateFile)) return JSON.parse(readFileSync(RUNTIME.stateFile, 'utf8'));
   } catch {}
-  return { seq: Math.floor(Date.now() / 1000), dailyStart: {}, positionsMeta: {}, usFillCount: 0, totalOrders: 0 };
+  return {
+    seq: Math.floor(Date.now() / 1000),
+    dailyStart: {},
+    dailyPeak: {},
+    haltedDays: {},
+    entriesToday: {},
+    positionsMeta: {},
+    totalOrders: 0,
+  };
 }
 
 function saveState(state) {
   try {
-    writeFileSync(CONFIG.stateFile, JSON.stringify(state, null, 2));
-  } catch (e) {
-    log(`warn: failed to save state: ${e.message}`);
+    writeFileSync(RUNTIME.stateFile, JSON.stringify(state, null, 2));
+  } catch (err) {
+    log(`warn: failed to save state: ${err.message}`);
   }
 }
 
@@ -77,13 +59,13 @@ async function fetchJson(url, opts = {}) {
     signal: AbortSignal.timeout(opts.timeoutMs ?? 20_000),
     headers: {
       accept: 'application/json',
-      'user-agent': 'Mozilla/5.0 (compatible; MakeFunOptionsBot/1.0)',
+      'user-agent': 'Mozilla/5.0 (compatible; MakeFunSteadyOptions/2.0)',
       ...(opts.headers ?? {}),
     },
   });
   const text = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status} ${url}: ${text.slice(0, 250)}`);
-  return JSON.parse(text);
+  return text ? JSON.parse(text) : {};
 }
 
 async function predictedApi(baseUrl, apiKey, path, init = {}) {
@@ -97,81 +79,13 @@ async function predictedApi(baseUrl, apiKey, path, init = {}) {
   });
 }
 
-// NYSE regular session check: Mon-Fri 09:30-16:00 America/New_York, excluding Jan 1 holiday.
-function getNyseTime(now = new Date()) {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/New_York',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    weekday: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
-  const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
-  const dateKey = `${parts.year}-${parts.month}-${parts.day}`;
-  const mins = Number(parts.hour) * 60 + Number(parts.minute);
-  const isWeekday = !['Sat', 'Sun'].includes(parts.weekday);
-  const isHoliday = dateKey === '2027-01-01' || dateKey === '2026-12-25';
-  const isOpen = isWeekday && !isHoliday && mins >= 9 * 60 + 35 && mins <= 15 * 60 + 45;
-  const nearClose = isWeekday && !isHoliday && mins >= 15 * 60 + 45 && mins < 16 * 60;
-  return { dateKey, mins, isOpen, nearClose };
-}
-
-function ema(values, period) {
-  if (values.length === 0) return 0;
-  const k = 2 / (period + 1);
-  let val = values[0];
-  for (let i = 1; i < values.length; i++) {
-    val = values[i] * k + val * (1 - k);
-  }
-  return val;
-}
-
-function computeTrendSignal(closes) {
-  if (closes.length < 22) return { dir: 0, strength: 0, rv: 0 };
-  const fast = ema(closes.slice(-20), 6);
-  const slow = ema(closes.slice(-30), 18);
-  const spread = (fast - slow) / slow;
-  const last = closes[closes.length - 1];
-  const prev3 = closes[closes.length - 4];
-  const mom3 = (last - prev3) / prev3;
-
-  // Compute short-term realized volatility (annualized from 5m returns)
-  const rets = [];
-  for (let i = Math.max(1, closes.length - 20); i < closes.length; i++) {
-    rets.push(Math.log(closes[i] / closes[i - 1]));
-  }
-  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
-  const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rets.length - 1);
-  const rv = Math.sqrt(variance * 288 * 365);
-
-  if (spread > 0.0012 && mom3 > 0.0008) return { dir: 1, strength: spread, rv };
-  if (spread < -0.0012 && mom3 < -0.0008) return { dir: -1, strength: Math.abs(spread), rv };
-  return { dir: 0, strength: Math.abs(spread), rv };
-}
-
-async function getDeribitCandles(instrument) {
-  const now = Date.now();
-  const start = now - 6 * 3600 * 1000;
-  const url = `${DERIBIT_API}/get_tradingview_chart_data?instrument_name=${encodeURIComponent(instrument)}&start_timestamp=${start}&end_timestamp=${now}&resolution=5`;
-  const data = await fetchJson(url);
-  return data?.result?.close || [];
-}
-
-async function getYahooCandles(symbol) {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=5m&range=2d`;
-  const data = await fetchJson(url);
-  const res = data?.chart?.result?.[0];
-  const closes = (res?.indicators?.quote?.[0]?.close || []).filter((x) => typeof x === 'number' && Number.isFinite(x));
-  const price = res?.meta?.regularMarketPrice ?? closes[closes.length - 1];
-  return { price, closes };
+function pageItems(page) {
+  if (Array.isArray(page)) return page;
+  return page.items || page.positions || page.instruments || page.orders || page.fills || [];
 }
 
 const instrumentCache = new Map();
 
-// predicted.gg lists only a subset of options, spread across multiple pages.
 async function listPredictedOptions(ctx, underlying) {
   const cached = instrumentCache.get(underlying);
   if (cached && Date.now() - cached.at < 10 * 60_000) return cached.items;
@@ -179,128 +93,248 @@ async function listPredictedOptions(ctx, underlying) {
   const seen = new Set();
   let cursor = '';
   do {
-    const path = '/v1/instruments?asset_class=option&limit=500&underlying=' + encodeURIComponent(underlying)
-      + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    const path = '/v1/instruments?asset_class=option&limit=500&underlying='
+      + encodeURIComponent(underlying)
+      + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
     const page = await predictedApi(ctx.baseUrl, ctx.apiKey, path);
-    const batch = Array.isArray(page) ? page : (page.instruments || page.items || []);
-    items.push(...batch);
+    items.push(...pageItems(page));
     cursor = page.has_more && page.next_cursor ? String(page.next_cursor) : '';
-    if (cursor && seen.has(cursor)) throw new Error('Repeated instrument cursor for ' + underlying);
+    if (cursor && seen.has(cursor)) throw new Error(`Repeated instrument cursor for ${underlying}`);
     seen.add(cursor);
   } while (cursor);
-  const usable = items.filter((x) => (!x.status || x.status === 'active') && !x.close_only);
+  const usable = items.filter((x) => (!x.status || x.status === 'active') && !x.close_only && x.tradable !== false);
   instrumentCache.set(underlying, { at: Date.now(), items: usable });
   return usable;
 }
 
-async function selectDeribitOption(ctx, currencyPrefix, wantType) {
-  // currencyPrefix: 'BTC_USDC' or 'ETH_USDC', wantType: 'C' or 'P'
-  const dry = CONFIG.dryRun && ctx.apiKey === 'dry-run';
-  const listed = dry ? null : new Set(
-    (await listPredictedOptions(ctx, currencyPrefix.split('_')[0] + '-USD'))
-      .filter((x) => x.tradable !== false).map((x) => x.symbol)
-  );
-  const url = `${DERIBIT_API}/get_book_summary_by_currency?currency=USDC&kind=option`;
+async function getYahooCloses(symbol) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=5m&range=2d`;
   const data = await fetchJson(url);
-  const items = (data?.result || []).filter((x) =>
-    (!listed || listed.has(x.instrument_name)) &&
-    x.instrument_name?.startsWith(`${currencyPrefix}-`) &&
-    x.instrument_name?.endsWith(`-${wantType}`) &&
-    x.bid_price > 0 &&
-    x.ask_price > 0 &&
-    x.mark_price > 0
-  );
+  const result = data?.chart?.result?.[0];
+  const closes = (result?.indicators?.quote?.[0]?.close || []).filter((x) => typeof x === 'number' && Number.isFinite(x));
+  const price = result?.meta?.regularMarketPrice ?? closes[closes.length - 1];
+  return { price, closes };
+}
 
+async function getDeribitCloses(instrument) {
   const now = Date.now();
-  // Filter by tight spread and reasonable price
-  const candidates = [];
-  for (const x of items) {
-    const mid = (x.bid_price + x.ask_price) / 2;
-    const spread = x.ask_price - x.bid_price;
-    const spreadFrac = mid > 0 ? spread / mid : 1;
-    if (spreadFrac > CONFIG.maxSpreadFrac && spread > 0.10) continue;
-    // Parse expiry like 29JAN27 from BTC_USDC-29JAN27-50000-C
-    const parts = x.instrument_name.split('-');
-    if (parts.length !== 4) continue;
-    const strike = Number(parts[2]);
-    const spot = x.underlying_price || x.estimated_delivery_price || 0;
-    if (!spot || !strike) continue;
-    const expiry = Date.parse(parts[1].replace(/^(\d{1,2})([A-Z]{3})(\d{2})$/, '$1 $2 20$3') + ' 08:00:00 UTC');
-    if (!Number.isFinite(expiry) || expiry - now < 24 * 3600 * 1000) continue;
-    const moneyness = Math.abs(strike - spot) / spot;
-    if (moneyness > 0.08) continue; // Keep near-the-money for high delta & tight spreads
-    candidates.push({
-      symbol: x.instrument_name,
-      bid: x.bid_price,
-      ask: x.ask_price,
-      mid,
-      spreadFrac,
-      volume: x.volume_usd || x.volume || 0,
-      moneyness,
-      spot,
-      strike,
+  const start = now - 8 * 3600 * 1000;
+  const url = `${DERIBIT_API}/get_tradingview_chart_data?instrument_name=${encodeURIComponent(instrument)}`
+    + `&start_timestamp=${start}&end_timestamp=${now}&resolution=5`;
+  const data = await fetchJson(url);
+  return data?.result?.close || [];
+}
+
+const yahooAuth = { cookie: '', crumb: '', at: 0 };
+
+async function refreshYahooAuth() {
+  const ua = 'Mozilla/5.0 (compatible; MakeFunSteadyOptions/2.0)';
+  const res = await fetch('https://fc.yahoo.com', {
+    signal: AbortSignal.timeout(15_000),
+    headers: { 'user-agent': ua },
+  });
+  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  yahooAuth.cookie = cookies.map((c) => c.split(';')[0]).join('; ');
+  const crumbRes = await fetch('https://query1.finance.yahoo.com/v1/test/getcrumb', {
+    signal: AbortSignal.timeout(15_000),
+    headers: {
+      'user-agent': ua,
+      ...(yahooAuth.cookie ? { cookie: yahooAuth.cookie } : {}),
+    },
+  });
+  const crumb = (await crumbRes.text()).trim();
+  if (!crumbRes.ok || !crumb || crumb.includes('{')) throw new Error('Yahoo crumb unavailable');
+  yahooAuth.crumb = crumb;
+  yahooAuth.at = Date.now();
+}
+
+async function yahooOptionChain(symbol, expiration) {
+  if (!yahooAuth.crumb || Date.now() - yahooAuth.at > 30 * 60_000) await refreshYahooAuth();
+  const qs = new URLSearchParams({ crumb: yahooAuth.crumb });
+  if (expiration) qs.set('date', String(expiration));
+  const url = `https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}?${qs}`;
+  try {
+    return await fetchJson(url, {
+      headers: yahooAuth.cookie ? { cookie: yahooAuth.cookie } : {},
+    });
+  } catch (err) {
+    if (!/401|403/.test(err.message)) throw err;
+    await refreshYahooAuth();
+    qs.set('crumb', yahooAuth.crumb);
+    return fetchJson(`https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(symbol)}?${qs}`, {
+      headers: yahooAuth.cookie ? { cookie: yahooAuth.cookie } : {},
     });
   }
+}
 
-  candidates.sort((a, b) => (a.spreadFrac - b.spreadFrac) || (a.moneyness - b.moneyness) || (b.volume - a.volume));
-  for (const c of candidates.slice(0, 6)) {
-    try {
-      const tk = await fetchJson(`${DERIBIT_API}/ticker?instrument_name=${encodeURIComponent(c.symbol)}`);
-      const r = tk?.result;
-      if (!r?.greeks) continue;
-      const absDelta = Math.abs(r.greeks.delta ?? 0);
-      if (absDelta < 0.30 || absDelta > 0.70) continue;
-      const bid = r.best_bid_price;
-      const ask = r.best_ask_price;
-      if (!bid || !ask || ask <= 0) continue;
-      const mid = (bid + ask) / 2;
-      const spreadFrac = (ask - bid) / mid;
-      if (spreadFrac > CONFIG.maxSpreadFrac && (ask - bid) > 0.10) continue;
-      return {
-        symbol: c.symbol,
-        bid,
-        ask,
-        mid,
-        delta: r.greeks.delta,
-        iv: r.mark_iv,
-        spreadFrac,
-      };
-    } catch {}
+function quoteFromYahooContract(row) {
+  const bid = Number(row?.bid ?? 0);
+  const ask = Number(row?.ask ?? 0);
+  const last = Number(row?.lastPrice ?? 0);
+  if (bid > 0 && ask > 0 && ask >= bid) {
+    return { bid, ask, last, iv: Number(row?.impliedVolatility ?? 0), synthetic: false };
+  }
+  // Premarket and some delayed chains print last without a live touch.
+  if (last > 0) {
+    return {
+      bid: last * 0.992,
+      ask: last * 1.008,
+      last,
+      iv: Number(row?.impliedVolatility ?? 0),
+      synthetic: true,
+    };
   }
   return null;
 }
 
-function roundQty(symbol, rawQty) {
-  const upper = symbol.toUpperCase();
-  if (OCC_SYMBOL_RE.test(upper)) {
-    return Math.max(1, Math.floor(rawQty)).toString();
+async function yahooQuoteForOcc(underlying, occSymbol, expiryUnix) {
+  const chain = await yahooOptionChain(underlying, expiryUnix);
+  const block = chain?.optionChain?.result?.[0]?.options?.[0];
+  if (!block) return null;
+  const rows = [...(block.calls || []), ...(block.puts || [])];
+  const row = rows.find((r) => String(r.contractSymbol || '').toUpperCase() === occSymbol.toUpperCase());
+  return quoteFromYahooContract(row);
+}
+
+async function deribitTicker(symbol) {
+  const data = await fetchJson(`${DERIBIT_API}/ticker?instrument_name=${encodeURIComponent(symbol)}`);
+  const r = data?.result;
+  if (!r) return null;
+  return {
+    bid: Number(r.best_bid_price ?? 0),
+    ask: Number(r.best_ask_price ?? 0),
+    delta: Number(r.greeks?.delta ?? 0),
+    iv: Number(r.mark_iv ?? 0),
+    spot: Number(r.underlying_price ?? r.index_price ?? 0),
+  };
+}
+
+async function pickUsContract(ctx, underlying, relaxSignal) {
+  const listed = ctx.dryRun && ctx.apiKey === 'dry-run'
+    ? null
+    : await listPredictedOptions(ctx, underlying);
+  const { price, closes } = await getYahooCloses(underlying);
+  if (!(price > 0) || closes.length < 30) return null;
+  const sig = trendSignal(closes);
+  let dir = sig.dir;
+  if (dir === 0 && relaxSignal) dir = closes[closes.length - 1] >= closes[closes.length - 8] ? 1 : -1;
+  if (dir === 0) return null;
+  const want = dir > 0 ? 'C' : 'P';
+
+  const chainHead = await yahooOptionChain(underlying);
+  const expirations = chainHead?.optionChain?.result?.[0]?.expirationDates || [];
+  const now = Date.now();
+  const chosenExp = expirations.find((ts) => {
+    const dte = (ts * 1000 - now) / 86_400_000;
+    return dte >= STRATEGY.usMinDte && dte <= STRATEGY.usMaxDte;
+  });
+  if (!chosenExp) return null;
+
+  const chain = await yahooOptionChain(underlying, chosenExp);
+  const block = chain?.optionChain?.result?.[0]?.options?.[0];
+  const rows = want === 'C' ? (block?.calls || []) : (block?.puts || []);
+  const listedSet = listed ? new Set(listed.map((x) => String(x.symbol || '').toUpperCase())) : null;
+  const tickBySymbol = new Map((listed || []).map((x) => [String(x.symbol || '').toUpperCase(), Number(x.price_increment || 0.01)]));
+
+  const scored = [];
+  for (const row of rows) {
+    const symbol = String(row.contractSymbol || '').toUpperCase();
+    const info = classifySymbol(symbol);
+    if (info.venue !== 'us' || info.cp !== want) continue;
+    if (listedSet && !listedSet.has(symbol)) continue;
+    const quote = quoteFromYahooContract(row);
+    if (!quote || !spreadOk(quote.bid, quote.ask)) continue;
+    if (quote.synthetic && !(quote.last >= STRATEGY.minUsPremium && quote.last <= STRATEGY.maxUsPremium)) continue;
+    if (quote.ask < STRATEGY.minUsPremium || quote.ask > STRATEGY.maxUsPremium) continue;
+    const dte = (parseOccExpiryMs(info.expiry) - now) / 86_400_000;
+    if (dte < STRATEGY.usMinDte || dte > STRATEGY.usMaxDte) continue;
+    const moneyness = Math.abs(info.strike - price) / price;
+    if (moneyness > STRATEGY.usMaxMoneyness) continue;
+    const mid = (quote.bid + quote.ask) / 2;
+    scored.push({
+      symbol,
+      underlying,
+      bid: quote.bid,
+      ask: quote.ask,
+      tick: tickBySymbol.get(symbol) || 0.01,
+      spreadFrac: (quote.ask - quote.bid) / mid,
+      moneyness,
+      dte,
+    });
   }
-  if (upper.startsWith('BTC_USDC-')) {
-    const q = Math.floor(rawQty * 100) / 100;
-    return q >= 0.01 ? q.toFixed(2) : null;
+  scored.sort((a, b) => a.spreadFrac - b.spreadFrac || a.moneyness - b.moneyness);
+  const pick = scored[0];
+  if (!pick) return null;
+  pick.reason = `us_trend(${underlying},dir=${dir},k=${pick.symbol},spr=${(pick.spreadFrac * 100).toFixed(1)}%)`;
+  return pick;
+}
+
+async function pickDeribitContract(ctx, spec) {
+  const closes = await getDeribitCloses(spec.perp);
+  const sig = trendSignal(closes);
+  if (sig.dir === 0) return null;
+  const want = sig.dir > 0 ? 'C' : 'P';
+  const listed = ctx.dryRun && ctx.apiKey === 'dry-run'
+    ? null
+    : new Set((await listPredictedOptions(ctx, spec.listedUnderlying)).map((x) => String(x.symbol || '').toUpperCase()));
+
+  const summary = await fetchJson(`${DERIBIT_API}/get_book_summary_by_currency?currency=USDC&kind=option`);
+  const now = Date.now();
+  const candidates = [];
+  for (const row of summary?.result || []) {
+    const symbol = String(row.instrument_name || '').toUpperCase();
+    const info = classifySymbol(symbol);
+    if (info.venue !== 'deribit' || info.underlying !== spec.prefix || info.cp !== want) continue;
+    if (listed && !listed.has(symbol)) continue;
+    const bid = Number(row.bid_price ?? 0);
+    const ask = Number(row.ask_price ?? 0);
+    if (!spreadOk(bid, ask, STRATEGY.hardSpreadFrac)) continue;
+    const expiry = parseDeribitExpiryMs(info.expiry);
+    const dte = (expiry - now) / 86_400_000;
+    if (!(dte >= STRATEGY.deribitMinDte && dte <= STRATEGY.deribitMaxDte)) continue;
+    const spot = Number(row.underlying_price || row.estimated_delivery_price || 0);
+    if (!(spot > 0) || !(info.strike > 0)) continue;
+    const moneyness = Math.abs(info.strike - spot) / spot;
+    if (moneyness > STRATEGY.deribitMaxMoneyness) continue;
+    const mid = (bid + ask) / 2;
+    candidates.push({ symbol, bid, ask, mid, moneyness, spreadFrac: (ask - bid) / mid, dte, spot });
   }
-  if (upper.startsWith('ETH_USDC-')) {
-    const q = Math.floor(rawQty * 10) / 10;
-    return q >= 0.1 ? q.toFixed(1) : null;
+  candidates.sort((a, b) => a.spreadFrac - b.spreadFrac || a.moneyness - b.moneyness);
+
+  for (const c of candidates.slice(0, 8)) {
+    const tk = await deribitTicker(c.symbol);
+    if (!tk || !spreadOk(tk.bid, tk.ask)) continue;
+    const absDelta = Math.abs(tk.delta);
+    if (absDelta < STRATEGY.minAbsDelta || absDelta > STRATEGY.maxAbsDelta) continue;
+    return {
+      symbol: c.symbol,
+      underlying: spec.prefix,
+      bid: tk.bid,
+      ask: tk.ask,
+      tick: 0.01,
+      reason: `deribit_trend(${spec.prefix},dir=${sig.dir},delta=${tk.delta.toFixed(2)})`,
+    };
   }
   return null;
 }
 
-async function placeTaggedOrder(ctx, { symbol, side, qty, limitPrice, reason }) {
-  ctx.state.seq += 1;
+async function placeTaggedOrder(ctx, order) {
+  ctx.state.seq = (ctx.state.seq || 0) + 1;
   const clientOrderId = `mf1.${ctx.commit8}.${ctx.state.seq}`;
   const payload = {
     client_order_id: clientOrderId,
-    symbol,
+    symbol: order.symbol,
     asset_class: ASSET_CLASS,
-    side,
-    type: limitPrice ? 'limit' : 'market',
-    qty: String(qty),
-    time_in_force: 'day',
-    ...(limitPrice ? { limit_price: String(limitPrice) } : {}),
+    side: order.side,
+    type: 'limit',
+    qty: String(order.qty),
+    limit_price: String(order.limitPrice),
+    time_in_force: order.tif || 'day',
+    ...(order.positionEffect ? { position_effect: order.positionEffect } : {}),
   };
-  if (CONFIG.dryRun) {
-    log(`[DRY_RUN] ${side.toUpperCase()} ${qty} ${symbol} (${clientOrderId}) reason=${reason}`);
+  saveState(ctx.state);
+  if (RUNTIME.dryRun) {
+    log(`[DRY_RUN] ${order.side.toUpperCase()} ${order.qty} ${order.symbol} @ ${order.limitPrice} (${clientOrderId}) ${order.reason}`);
     return { dryRun: true, clientOrderId };
   }
   const res = await predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/orders', {
@@ -308,279 +342,115 @@ async function placeTaggedOrder(ctx, { symbol, side, qty, limitPrice, reason }) 
     body: JSON.stringify(payload),
   });
   ctx.state.totalOrders = (ctx.state.totalOrders || 0) + 1;
-  if (OCC_SYMBOL_RE.test(symbol.toUpperCase())) {
-    ctx.state.usFillCount = (ctx.state.usFillCount || 0) + 1;
-  }
   saveState(ctx.state);
-  log(`ORDER ${side.toUpperCase()} ${qty} ${symbol} id=${clientOrderId} status=${res?.order?.status ?? 'accepted'} reason=${reason}`);
+  log(`ORDER ${order.side.toUpperCase()} ${order.qty} ${order.symbol} @ ${order.limitPrice} id=${clientOrderId} status=${res?.order?.status ?? 'accepted'} ${order.reason}`);
   return res;
 }
 
-async function manageOpenPositions(ctx, positions, nyse) {
-  for (const pos of positions) {
-    const qty = Number(pos.qty ?? pos.quantity ?? 0);
-    if (!qty || qty <= 0) continue;
-    const symbol = pos.symbol;
-    const isUs = OCC_SYMBOL_RE.test(symbol.toUpperCase());
-    if (isUs && !nyse.isOpen && !nyse.nearClose) continue;
-
-    const avgEntry = Number(pos.avg_entry_price ?? pos.average_entry_price ?? pos.avg_cost ?? 0);
-    const curPrice = Number(pos.current_price ?? pos.mark_price ?? 0);
-    const meta = ctx.state.positionsMeta[symbol] || { openedAt: Date.now(), peakPnlPct: 0 };
-
-    // Close US positions before NYSE close to prevent overnight gap risk
-    if (isUs && nyse.nearClose) {
-      await placeTaggedOrder(ctx, { symbol, side: 'sell', qty: roundQty(symbol, qty) || String(qty), reason: 'us_eod_flatten' });
-      delete ctx.state.positionsMeta[symbol];
-      saveState(ctx.state);
-      continue;
-    }
-
-    if (avgEntry > 0 && curPrice > 0) {
-      const pnlPct = (curPrice - avgEntry) / avgEntry;
-      meta.peakPnlPct = Math.max(meta.peakPnlPct ?? 0, pnlPct);
-      ctx.state.positionsMeta[symbol] = meta;
-
-      const heldMs = Date.now() - (meta.openedAt || Date.now());
-      let exitReason = null;
-      if (pnlPct >= CONFIG.takeProfitPct) exitReason = `take_profit(${(pnlPct * 100).toFixed(1)}%)`;
-      else if (pnlPct <= CONFIG.stopLossPct) exitReason = `stop_loss(${(pnlPct * 100).toFixed(1)}%)`;
-      else if (meta.peakPnlPct >= CONFIG.trailingTriggerPct && pnlPct <= meta.peakPnlPct - CONFIG.trailingGivebackPct) {
-        exitReason = `trailing_stop(peak=${(meta.peakPnlPct * 100).toFixed(1)}%,now=${(pnlPct * 100).toFixed(1)}%)`;
-      } else if (heldMs >= CONFIG.maxHoldMs && pnlPct > 0.01) {
-        exitReason = `time_profit_exit(${(pnlPct * 100).toFixed(1)}%)`;
-      } else if (heldMs >= CONFIG.maxHoldMs * 1.5) {
-        exitReason = `time_stop(${(pnlPct * 100).toFixed(1)}%)`;
-      }
-
-      if (exitReason) {
-        const sellQty = roundQty(symbol, qty) || String(qty);
-        await placeTaggedOrder(ctx, { symbol, side: 'sell', qty: sellQty, reason: exitReason });
-        delete ctx.state.positionsMeta[symbol];
-        saveState(ctx.state);
-      }
-    }
+async function liveLimitForClose(symbol) {
+  const info = classifySymbol(symbol);
+  if (info.venue === 'deribit') {
+    const tk = await deribitTicker(symbol);
+    if (tk?.bid > 0) return { limit: tk.bid, tick: 0.01 };
   }
+  if (info.venue === 'us') {
+    const expiryMs = parseOccExpiryMs(info.expiry);
+    const expiryUnix = Math.floor(Date.UTC(
+      2000 + Number(info.expiry.slice(0, 2)),
+      Number(info.expiry.slice(2, 4)) - 1,
+      Number(info.expiry.slice(4, 6)),
+    ) / 1000);
+    try {
+      const q = await yahooQuoteForOcc(info.underlying, symbol, expiryUnix);
+      if (q?.bid > 0) return { limit: q.bid, tick: 0.01 };
+    } catch (err) {
+      log(`close quote ${symbol}: ${err.message}`);
+    }
+    void expiryMs;
+  }
+  return null;
 }
 
-async function evaluateDeribit(ctx, equity, openSymbols, totalExposure, sizeMult) {
-  const pairs = [
-    { prefix: 'BTC_USDC', perp: 'BTC-PERPETUAL' },
-    { prefix: 'ETH_USDC', perp: 'ETH-PERPETUAL' },
-  ];
-  for (const { prefix, perp } of pairs) {
-    if (totalExposure >= equity * CONFIG.maxDeribitExposureFrac) break;
-    // Skip if we already hold an option on this underlying
-    if ([...openSymbols].some((s) => s.startsWith(`${prefix}-`))) continue;
-
-    try {
-      const closes = await getDeribitCandles(perp);
-      const sig = computeTrendSignal(closes);
-      if (sig.dir === 0) continue;
-
-      const wantType = sig.dir > 0 ? 'C' : 'P';
-      const contract = await selectDeribitOption(ctx, prefix, wantType);
-      if (!contract) continue;
-
-      const budget = equity * CONFIG.maxSinglePosFrac * sizeMult;
-      const rawQty = budget / contract.ask;
-      const qty = roundQty(contract.symbol, rawQty);
-      if (!qty) continue;
-
-      await placeTaggedOrder(ctx, {
-        symbol: contract.symbol,
-        side: 'buy',
-        qty,
-        reason: `deribit_mom(${perp},dir=${sig.dir},str=${(sig.strength * 100).toFixed(2)}%,spr=${(contract.spreadFrac * 100).toFixed(1)}%)`,
-      });
-      ctx.state.positionsMeta[contract.symbol] = { openedAt: Date.now(), peakPnlPct: 0 };
-      openSymbols.add(contract.symbol);
-      totalExposure += Number(qty) * contract.ask;
-      saveState(ctx.state);
-    } catch (e) {
-      log(`deribit eval error (${prefix}): ${e.message}`);
-    }
-  }
-  return totalExposure;
-}
-
-async function evaluateUsOptions(ctx, equity, openSymbols, totalExposure, sizeMult, nyse) {
-  if (!nyse.isOpen) return totalExposure;
-  for (const underlying of CONFIG.usUnderlyings) {
-    if (totalExposure >= equity * CONFIG.maxTotalExposureFrac) break;
-    if ([...openSymbols].some((s) => s.startsWith(underlying) && OCC_SYMBOL_RE.test(s))) continue;
-
-    try {
-      const { price, closes } = await getYahooCandles(underlying);
-      if (!price || closes.length < 22) continue;
-      const sig = computeTrendSignal(closes);
-      // If we haven't made any US fill yet today, allow a lighter threshold so we definitely get on the 252-day NYSE grid
-      const dir = sig.dir !== 0 ? sig.dir : (ctx.state.usFillCount === 0 ? (closes[closes.length - 1] >= closes[closes.length - 6] ? 1 : -1) : 0);
-      if (dir === 0) continue;
-
-      const list = (await listPredictedOptions(ctx, underlying)).filter((x) => x.tradable !== false);
-      const wantCP = dir > 0 ? 'C' : 'P';
-      const nowMs = Date.now();
-
-      const scored = [];
-      for (const item of list) {
-        const sym = item.symbol || item.id;
-        const m = sym && OCC_SYMBOL_RE.exec(sym.toUpperCase());
-        if (!m || m[3] !== wantCP) continue;
-        const yy = 2000 + Number(m[2].slice(0, 2));
-        const mm = Number(m[2].slice(2, 4)) - 1;
-        const dd = Number(m[2].slice(4, 6));
-        const dte = (Date.UTC(yy, mm, dd, 21, 0) - nowMs) / 86_400_000;
-        if (dte < 1.5 || dte > 18) continue;
-        const strike = Number(m[4]) / 1000;
-        const dist = Math.abs(strike - price) / price;
-        if (dist > 0.025) continue;
-        scored.push({ symbol: sym.toUpperCase(), dte, strike, dist });
+function buildContext(base) {
+  const ctx = {
+    ...base,
+    log,
+    saveState,
+    dryRun: RUNTIME.dryRun,
+    async loadAccount() {
+      if (RUNTIME.dryRun) {
+        return { equity: 100_000, positions: [] };
       }
-
-      scored.sort((a, b) => a.dist - b.dist || a.dte - b.dte);
-      const pick = scored[0];
-      if (!pick) continue;
-
-      // Estimate ATM/NTM option premium (sigma ~ 20% ETF / 35% stock) for equity-based sizing under 25% cap
-      const ivEst = (underlying === 'SPY' || underlying === 'QQQ') ? 0.19 : 0.35;
-      const intrinsic = wantCP === 'C' ? Math.max(0, price - pick.strike) : Math.max(0, pick.strike - price);
-      const timeVal = 0.42 * price * ivEst * Math.sqrt(Math.max(1, pick.dte) / 365);
-      const estContractUsd = Math.max(80, (intrinsic + timeVal) * 100);
-
-      const isIndex = underlying === 'SPY' || underlying === 'QQQ';
-      const targetBudget = Math.min(
-        equity * (isIndex ? CONFIG.maxUsSinglePosFrac : CONFIG.maxUsSliceFrac) * sizeMult,
-        equity * CONFIG.maxTotalExposureFrac - totalExposure,
-      );
-      const sliceBudget = equity * CONFIG.maxUsSliceFrac * sizeMult;
-      let remaining = targetBudget;
-      let boughtTotal = 0;
-
-      for (let s = 0; s < 2 && remaining >= estContractUsd; s++) {
-        const thisBudget = Math.min(remaining, sliceBudget);
-        let contracts = Math.max(1, Math.floor(thisBudget / estContractUsd));
-        contracts = Math.min(contracts, 120);
-        try {
-          await placeTaggedOrder(ctx, {
-            symbol: pick.symbol,
-            side: 'buy',
-            qty: String(contracts),
-            reason: `us_mom(${underlying},spot=${price.toFixed(2)},strike=${pick.strike},dte=${pick.dte.toFixed(1)},dir=${dir},s${s + 1})`,
-          });
-          boughtTotal += contracts;
-          remaining -= contracts * estContractUsd;
-        } catch (err) {
-          // If rejected by predicted.gg 25% size_cap, retry once at half size
-          if (/size|cap|buying|margin|limit/i.test(err.message) && contracts > 1) {
-            const half = Math.max(1, Math.floor(contracts / 2));
-            await placeTaggedOrder(ctx, {
-              symbol: pick.symbol,
-              side: 'buy',
-              qty: String(half),
-              reason: `us_mom_retry(${underlying},qty=${half},s${s + 1})`,
-            });
-            boughtTotal += half;
-          } else {
-            throw err;
-          }
-          break;
+      const [acct, posResp] = await Promise.all([
+        predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/account'),
+        predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/positions'),
+      ]);
+      return {
+        equity: Number(acct.equity ?? acct.cash ?? 100_000),
+        positions: pageItems(posResp),
+      };
+    },
+    async countUsOptionFills() {
+      if (RUNTIME.dryRun) return 0;
+      try {
+        const page = await predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/fills?limit=200');
+        return pageItems(page).filter((f) => classifySymbol(f.symbol).venue === 'us').length;
+      } catch {
+        return 0;
+      }
+    },
+    async cancelStaleOpens() {
+      if (RUNTIME.dryRun) return;
+      try {
+        const page = await predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/orders?status=open&limit=100');
+        for (const order of pageItems(page)) {
+          if (order.side !== 'buy') continue;
+          const ageMs = Date.now() - Date.parse(order.accepted_at || order.updated_at || 0);
+          if (ageMs < 90_000) continue;
+          await predictedApi(ctx.baseUrl, ctx.apiKey, `/v1/orders/${encodeURIComponent(order.id)}`, { method: 'DELETE' });
+          log(`cancel stale open ${order.symbol} ${order.id}`);
         }
+      } catch (err) {
+        log(`cancel scan: ${err.message}`);
       }
-      if (boughtTotal > 0) {
-        ctx.state.positionsMeta[pick.symbol] = { openedAt: Date.now(), peakPnlPct: 0 };
-        openSymbols.add(pick.symbol);
-        totalExposure += boughtTotal * estContractUsd;
-        saveState(ctx.state);
+    },
+    async pickUsContract(underlying, relaxSignal) {
+      return pickUsContract(ctx, underlying, relaxSignal);
+    },
+    async pickDeribitContract(spec) {
+      return pickDeribitContract(ctx, spec);
+    },
+    async openPosition({ symbol, qty, limitPrice, tif, reason }) {
+      return placeTaggedOrder(ctx, { symbol, side: 'buy', qty, limitPrice, tif, reason });
+    },
+    async closePosition(symbol, qty, reason) {
+      const info = classifySymbol(symbol);
+      const quote = await liveLimitForClose(symbol);
+      let limitPrice = quote?.limit;
+      if (!(limitPrice > 0)) {
+        const pos = (await ctx.loadAccount()).positions.find((p) => p.symbol === symbol);
+        const mark = Number(pos?.mark_price ?? pos?.avg_cost ?? 0);
+        limitPrice = mark > 0 ? mark * 0.98 : 0.01;
       }
-    } catch (e) {
-      log(`us eval error (${underlying}): ${e.message}`);
-    }
-  }
-  return totalExposure;
-}
-
-async function step(ctx) {
-  const nyse = getNyseTime();
-  let equity = 100_000;
-  let positions = [];
-
-  if (!CONFIG.dryRun) {
-    const [acct, posResp] = await Promise.all([
-      predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/account'),
-      predictedApi(ctx.baseUrl, ctx.apiKey, '/v1/positions'),
-    ]);
-    equity = Number(acct.equity ?? acct.portfolio_value ?? acct.cash ?? 100_000);
-    positions = Array.isArray(posResp) ? posResp : (posResp.positions || posResp.items || []);
-  }
-
-  if (!ctx.state.dailyStart[nyse.dateKey]) {
-    ctx.state.dailyStart[nyse.dateKey] = equity;
-    saveState(ctx.state);
-  }
-  const dayStart = ctx.state.dailyStart[nyse.dateKey];
-  const dayPnlPct = dayStart > 0 ? (equity - dayStart) / dayStart : 0;
-
-  // Always manage existing positions first (take profits / stops / EOD flatten)
-  await manageOpenPositions(ctx, positions, nyse);
-
-  // Track daily peak equity for MPPM(gamma=10) profit banking
-  ctx.state.dailyPeak = ctx.state.dailyPeak || {};
-  const prevPeak = ctx.state.dailyPeak[nyse.dateKey] ?? dayStart;
-  const dayPeak = Math.max(prevPeak, equity);
-  if (dayPeak !== prevPeak) {
-    ctx.state.dailyPeak[nyse.dateKey] = dayPeak;
-    saveState(ctx.state);
-  }
-  const dayPeakPct = dayStart > 0 ? (dayPeak - dayStart) / dayStart : 0;
-
-  // Hard daily profit bank (+12%) or trailing profit lock (peak >= +7% and pullback >= 2.2%) -> flatten all & halt for the day
-  const hitBank = dayPnlPct >= CONFIG.dailyProfitBankPct;
-  const hitTrailBank = dayPeakPct >= CONFIG.dailyProfitLockPct && (dayPeakPct - dayPnlPct) >= CONFIG.dailyProfitPullbackPct && dayPnlPct > 0.02;
-  if (hitBank || hitTrailBank) {
-    const why = hitBank ? `daily_profit_bank(+${(dayPnlPct * 100).toFixed(2)}%)` : `daily_trail_bank(peak=+${(dayPeakPct * 100).toFixed(2)}%,now=+${(dayPnlPct * 100).toFixed(2)}%)`;
-    log(`PROFIT BANK: ${why}. Flattening open positions and pausing entries for ${nyse.dateKey}.`);
-    for (const pos of positions) {
-      const qty = Number(pos.qty ?? pos.quantity ?? 0);
-      if (!(qty > 0)) continue;
-      const isUs = OCC_SYMBOL_RE.test(pos.symbol.toUpperCase());
-      if (isUs && !nyse.isOpen && !nyse.nearClose) continue;
-      await placeTaggedOrder(ctx, { symbol: pos.symbol, side: 'sell', qty: roundQty(pos.symbol, qty) || String(qty), reason: why });
-      delete ctx.state.positionsMeta[pos.symbol];
-    }
-    saveState(ctx.state);
-    return;
-  }
-
-  // Daily drawdown circuit breaker (critical for MPPM gamma=10) -> flatten losing positions & halt for the day
-  if (dayPnlPct <= CONFIG.dailyLossStopPct) {
-    log(`CIRCUIT BREAKER: daily PnL ${(dayPnlPct * 100).toFixed(2)}% <= ${(CONFIG.dailyLossStopPct * 100).toFixed(1)}%. Flattening and pausing for ${nyse.dateKey}.`);
-    for (const pos of positions) {
-      const qty = Number(pos.qty ?? pos.quantity ?? 0);
-      if (!(qty > 0)) continue;
-      const isUs = OCC_SYMBOL_RE.test(pos.symbol.toUpperCase());
-      if (isUs && !nyse.isOpen && !nyse.nearClose) continue;
-      await placeTaggedOrder(ctx, { symbol: pos.symbol, side: 'sell', qty: roundQty(pos.symbol, qty) || String(qty), reason: 'daily_loss_circuit_breaker' });
-      delete ctx.state.positionsMeta[pos.symbol];
-    }
-    saveState(ctx.state);
-    return;
-  }
-
-  const sizeMult = dayPnlPct >= CONFIG.dailyProfitLockPct ? 0.45 : 1.0;
-
-  const openSymbols = new Set(positions.filter((p) => Number(p.qty ?? p.quantity ?? 0) > 0).map((p) => p.symbol));
-  let totalExposure = positions.reduce((sum, p) => sum + Math.abs(Number(p.market_value ?? 0)), 0);
-
-  log(`tick equity=$${equity.toFixed(2)} dayPnL=${(dayPnlPct * 100).toFixed(2)}% openPos=${openSymbols.size} exp=$${totalExposure.toFixed(0)} nyseOpen=${nyse.isOpen}`);
-
-  totalExposure = await evaluateDeribit(ctx, equity, openSymbols, totalExposure, sizeMult);
-  await evaluateUsOptions(ctx, equity, openSymbols, totalExposure, sizeMult, nyse);
+      const tick = quote?.tick || 0.01;
+      const rounded = Math.max(tick, Math.floor((limitPrice / tick) + 1e-12) * tick);
+      return placeTaggedOrder(ctx, {
+        symbol,
+        side: 'sell',
+        qty,
+        limitPrice: Number(rounded.toFixed(4)),
+        tif: info.venue === 'deribit' ? 'gtc' : 'day',
+        positionEffect: 'close',
+        reason,
+      });
+    },
+  };
+  return ctx;
 }
 
 async function main() {
   const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = CONFIG.dryRun ? (process.env.CT_API_KEY?.trim() || 'dry-run') : process.env.CT_API_KEY?.trim();
+  const apiKey = RUNTIME.dryRun ? (process.env.CT_API_KEY?.trim() || 'dry-run') : process.env.CT_API_KEY?.trim();
   if (!apiKey) throw new Error('Missing required environment variable: CT_API_KEY');
 
   const commit8 = (process.env.RACE_COMMIT8?.trim() || '').toLowerCase();
@@ -588,17 +458,17 @@ async function main() {
     throw new Error('RACE_COMMIT8 must be the first 8 hex characters of your submitted git commit SHA');
   }
 
-  const ctx = { baseUrl, apiKey, commit8, state: loadState() };
-  log(`Starting options bot (commit8=${commit8}, poll=${CONFIG.pollIntervalSec}s, dryRun=${CONFIG.dryRun})`);
+  const ctx = buildContext({ baseUrl, apiKey, commit8, state: loadState() });
+  log(`Starting steady-options bot (commit8=${commit8}, poll=${RUNTIME.pollIntervalSec}s, dryRun=${RUNTIME.dryRun})`);
 
   while (true) {
     try {
-      await step(ctx);
+      await runCycle(ctx);
     } catch (err) {
       log(`cycle error: ${err.message}`);
     }
-    if (CONFIG.runOnce) break;
-    await new Promise((r) => setTimeout(r, CONFIG.pollIntervalSec * 1000));
+    if (RUNTIME.runOnce) break;
+    await new Promise((r) => setTimeout(r, RUNTIME.pollIntervalSec * 1000));
   }
 }
 
@@ -608,3 +478,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.exit(1);
   });
 }
+
+export { placeTaggedOrder, listPredictedOptions, pickUsContract, pickDeribitContract, buildContext };
